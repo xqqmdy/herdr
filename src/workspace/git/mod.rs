@@ -7,6 +7,7 @@ mod status;
 pub(super) mod test_support;
 
 pub(crate) use self::discovery::automatic_workspace_label;
+pub(super) use self::status::jj_workspace_root;
 
 pub use self::{
     discovery::{

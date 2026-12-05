@@ -81,8 +81,22 @@ pub struct GitUpstreamIdentity {
     pub oid: Option<String>,
 }
 
+pub(crate) fn jj_workspace_root(cwd: &Path) -> Option<PathBuf> {
+    for path in cwd.ancestors() {
+        if path.join(".jj").is_dir() {
+            return Some(canonicalize_best_effort_path(path));
+        }
+        if path.join(".git").exists() {
+            return None;
+        }
+    }
+    None
+}
+
 pub fn git_status_cache_key(cwd: &Path) -> Option<PathBuf> {
-    git_worktree_info(cwd).map(|info| canonicalize_best_effort_path(&info.repo_root))
+    jj_workspace_root(cwd).or_else(|| {
+        git_worktree_info(cwd).map(|info| canonicalize_best_effort_path(&info.repo_root))
+    })
 }
 
 pub fn git_status_cache_key_for_space(space: &GitSpaceMetadata) -> PathBuf {
@@ -102,6 +116,9 @@ pub fn git_status_snapshot_for_cwd_with_demand(
     cached: Option<&GitStatusCacheEntry>,
     demand: GitStatusRefreshDemand,
 ) -> (WorkspaceGitStatusSnapshot, Option<GitStatusCacheEntry>) {
+    if let Some(root) = jj_workspace_root(cwd) {
+        return (jj_status_snapshot(&root, demand), None);
+    }
     if let Some(cached) = cached.filter(|entry| {
         entry.fingerprint.is_none()
             && entry
@@ -206,6 +223,86 @@ pub fn git_status_snapshot_for_cwd_with_demand(
             snapshot,
         }),
     )
+}
+
+fn jj_output(root: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("jj")
+        .current_dir(root)
+        .args(["--ignore-working-copy", "--no-pager", "--color=never"])
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+}
+
+fn jj_status_snapshot(root: &Path, demand: GitStatusRefreshDemand) -> WorkspaceGitStatusSnapshot {
+    const NEAREST_BOOKMARK: &str = "latest(heads(::@- & bookmarks()), 1)";
+    let mut branch = None;
+    let mut ahead_behind = None;
+    if demand.branch || demand.ahead_behind {
+        let refs = if demand.ahead_behind {
+            jj_output(root, &[
+                "bookmark", "list", "--tracked", "-r", NEAREST_BOOKMARK,
+                "-T", "if(remote && tracked && !conflict, name ++ \"\\t\" ++ remote ++ \"\\t\" ++ normal_target.commit_id() ++ \"\\n\")",
+            ]).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let names = jj_output(
+            root,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                NEAREST_BOOKMARK,
+                "-T",
+                "local_bookmarks.map(|b| if(!b.conflict(), b.name() ++ \"\\n\"))",
+            ],
+        )
+        .unwrap_or_default();
+        let mut names: Vec<_> = names.lines().filter(|name| !name.is_empty()).collect();
+        names.sort_unstable();
+        if let Some(name) = names.first() {
+            if demand.branch {
+                branch = Some((*name).to_string());
+            }
+            if demand.ahead_behind {
+                let mut remotes: Vec<_> = refs
+                    .lines()
+                    .filter_map(|line| {
+                        let mut fields = line.split('\t');
+                        let (local, remote, oid) = (fields.next()?, fields.next()?, fields.next()?);
+                        (local == *name
+                            && !oid.is_empty()
+                            && oid.bytes().all(|c| c.is_ascii_hexdigit()))
+                        .then_some((remote, oid))
+                    })
+                    .collect();
+                remotes.sort_unstable();
+                if let Some((_, oid)) = remotes.first() {
+                    let count = |revset: String| -> Option<usize> {
+                        let output =
+                            jj_output(root, &["log", "--no-graph", "-r", &revset, "-T", "\"x\""])?;
+                        Some(output.len())
+                    };
+                    ahead_behind =
+                        count(format!("::@- ~ ::{oid}")).zip(count(format!("::{oid} ~ ::@-")));
+                }
+            }
+        }
+    }
+    WorkspaceGitStatusSnapshot {
+        auto_label: fallback_label_from_cwd(root),
+        branch,
+        ahead_behind,
+        space: git_worktree_info(root)
+            .filter(|info| canonicalize_best_effort_path(&info.repo_root) == root)
+            .map(|info| git_space_metadata_from_info(&info)),
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +446,122 @@ mod tests {
         git_space_metadata,
         test_support::{run_git, temp_test_dir, write_fake_tracked_repo},
     };
+
+    fn run_jj(cwd: &Path, args: &[&str]) {
+        let output = std::process::Command::new("jj")
+            .current_dir(cwd)
+            .env("JJ_USER", "Test User")
+            .env("JJ_EMAIL", "test@example.com")
+            .args(args)
+            .output()
+            .expect("run jj");
+        assert!(
+            output.status.success(),
+            "jj failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn jj_status_tracks_parent_and_refreshes_without_snapshotting() {
+        if std::process::Command::new("jj")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let root = temp_test_dir("jj-status");
+        run_jj(&root, &["git", "init", "--no-colocate", "remote"]);
+        run_jj(&root, &["git", "init", "--colocate", "local"]);
+        let non_colocated = root.join("remote");
+        let non_colocated_status = git_status_snapshot_for_cwd(&non_colocated, None).0;
+        assert_eq!(non_colocated_status.space, None);
+        assert_eq!(non_colocated_status.ahead_behind, None);
+        assert_eq!(
+            git_status_cache_key(&non_colocated),
+            Some(std::fs::canonicalize(&non_colocated).unwrap())
+        );
+        let local = root.join("local");
+        let remote = root.join("remote/.jj/repo/store/git");
+        run_jj(
+            &local,
+            &["git", "remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_jj(&local, &["describe", "-m", "initial"]);
+        run_jj(&local, &["bookmark", "create", "main"]);
+        run_jj(&local, &["git", "push", "--bookmark", "main"]);
+        let nested = local.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(
+            git_status_cache_key(&nested),
+            Some(std::fs::canonicalize(&local).unwrap())
+        );
+        let initial = git_status_snapshot_for_cwd(&local, None).0;
+        assert_eq!(initial.branch.as_deref(), Some("main"));
+        assert_eq!(initial.ahead_behind, Some((0, 0)));
+        assert!(initial.space.is_some());
+        std::fs::write(local.join("untracked"), "test").unwrap();
+        let before =
+            jj_output(&local, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]).unwrap();
+        let _ = git_status_snapshot_for_cwd(&local, None);
+        let after =
+            jj_output(&local, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]).unwrap();
+        assert_eq!(before, after);
+        run_jj(&local, &["describe", "-m", "second"]);
+        run_jj(&local, &["new"]);
+        let changed = git_status_snapshot_for_cwd(&local, None).0;
+        assert_eq!(changed.ahead_behind, Some((1, 0)));
+
+        run_jj(&local, &["bookmark", "set", "main", "-r", "@-"]);
+        run_jj(&local, &["git", "push", "--bookmark", "main"]);
+        run_jj(&local, &["new", "main@origin-"]);
+        run_jj(&local, &["bookmark", "set", "main", "-r", "@-"]);
+        let behind = git_status_snapshot_for_cwd(&local, None).0;
+        assert_eq!(behind.branch.as_deref(), Some("main"));
+        assert_eq!(behind.ahead_behind, Some((0, 1)));
+
+        run_jj(&local, &["describe", "-m", "alternate"]);
+        run_jj(&local, &["new"]);
+        let diverged = git_status_snapshot_for_cwd(&local, None).0;
+        assert_eq!(diverged.ahead_behind, Some((1, 1)));
+
+        run_jj(&local, &["bookmark", "untrack", "main@origin"]);
+        let untracked = git_status_snapshot_for_cwd(&local, None).0;
+        assert_eq!(untracked.branch.as_deref(), Some("main"));
+        assert_eq!(untracked.ahead_behind, None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn jj_cache_key_prefers_nested_workspace_over_git_root() {
+        let root = temp_test_dir("nested-jj-key");
+        write_fake_tracked_repo(&root);
+        let nested = root.join("nested");
+        std::fs::create_dir_all(nested.join(".jj")).unwrap();
+        assert_eq!(
+            git_status_cache_key(&nested),
+            Some(std::fs::canonicalize(&nested).unwrap())
+        );
+        let (space, _, key) = crate::workspace::discover_workspace_git_identity(&nested);
+        assert_eq!(space, None);
+        assert_eq!(key, std::fs::canonicalize(&nested).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nested_git_repository_is_not_treated_as_outer_jj() {
+        let root = temp_test_dir("nested-git-under-jj");
+        std::fs::create_dir(root.join(".jj")).unwrap();
+        let nested = root.join("nested");
+        write_fake_tracked_repo(&nested);
+        assert_eq!(jj_workspace_root(&nested), None);
+        assert_eq!(
+            git_status_cache_key(&nested),
+            Some(std::fs::canonicalize(&nested).unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

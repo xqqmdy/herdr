@@ -61,6 +61,11 @@ pub struct WorkspaceGitStatusSnapshot {
 pub(crate) fn discover_workspace_git_identity(
     cwd: &std::path::Path,
 ) -> (Option<GitSpaceMetadata>, String, PathBuf) {
+    if let Some(root) = self::git::jj_workspace_root(cwd) {
+        let space = git_space_metadata(cwd)
+            .filter(|space| self::git::git_status_cache_key_for_space(space) == root);
+        return (space, fallback_label_from_cwd(cwd), root);
+    }
     let space = git_space_metadata(cwd);
     let auto_label = space
         .as_ref()
